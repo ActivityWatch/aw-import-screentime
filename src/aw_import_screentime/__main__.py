@@ -54,6 +54,7 @@ Storefront: TypeAlias = str
 Storefronts: TypeAlias = Sequence[Storefront]
 Events: TypeAlias = list[Event]
 Watermarks: TypeAlias = dict[DeviceId, float]
+FileStamps: TypeAlias = dict[Path, tuple[int, int]]  # (mtime_ns, size)
 EventIdentity: TypeAlias = tuple[str, Optional[int], Optional[str]]
 EventSpan: TypeAlias = tuple[datetime, datetime, Optional[str]]
 
@@ -714,9 +715,24 @@ def iter_device_files(device_id: DeviceId) -> Iterator[Path]:
     except (FileNotFoundError, PermissionError) as e:
         logger.warning("Skipping device %s: %s", device_id, e)
         return iter(())
-    files.sort(key=lambda p: p.stat().st_mtime)  # oldest → newest
+    stamps = stat_files(files)
+    files = sorted(stamps, key=lambda p: stamps[p][0])  # oldest → newest
     logger.debug("Enumerated files for %s: %d file(s)", device_id, len(files))
     return iter(files)
+
+
+def stat_files(files: Iterable[Path]) -> FileStamps:
+    """Return (mtime_ns, size) per file, leaving out files that have vanished."""
+    stamps: FileStamps = {}
+    for p in files:
+        try:
+            st = p.stat()
+        except FileNotFoundError:
+            # Biome pruned or renamed the file after we listed it.
+            logger.debug("File vanished during enumeration: %s", p)
+            continue
+        stamps[p] = (st.st_mtime_ns, st.st_size)
+    return stamps
 
 
 def tail_device_files(device_id: DeviceId, *, limit: int) -> list[Path]:
@@ -841,7 +857,10 @@ def save_watermarks(last_cf: Watermarks) -> None:
 # Per-device state dataclass for watermarks and tracking
 @dataclass(slots=True)
 class DeviceState:
-    last_file: Optional[Path] = None
+    # Files read so far, as they were then. Not persisted: a restart reads all.
+    seen: FileStamps = field(default_factory=dict)
+    # When each file first failed with an access error (monotonic). Not persisted.
+    access_errors: dict[Path, float] = field(default_factory=dict)
     last_cf: float = float("-inf")
     last_advance_wall: float = 0.0
     open_interval: Optional[OpenIntervalState] = None
@@ -860,13 +879,16 @@ class DeviceRuntime:
 @dataclass(slots=True)
 class NewEvents:
     events: list[AppInFocusEventT]
-    new_last_file: Optional[Path]
+    # Files covered by this scan; None if it has to be repeated
+    seen: Optional[FileStamps]
     new_last_cf: Optional[float]
     dirty: bool
 
 
 WATCH_TAIL_FILE_LIMIT = 2
 WATCH_SAFETY_RESCAN_SECONDS = 60.0
+# How long an older file with an access error may hold up its device
+WATCH_ACCESS_ERROR_GRACE_SECONDS = 600.0
 
 
 def read_new_events_for_device(
@@ -875,46 +897,80 @@ def read_new_events_for_device(
     *,
     tail_limit: int = WATCH_TAIL_FILE_LIMIT,
 ) -> NewEvents:
-    """Return decoded protobufs newer than the watermark without mutating state."""
-    files = tail_device_files(dev, limit=tail_limit)
+    """Return decoded protobufs newer than the watermark.
+
+    The caller commits the result to state; only `access_errors` is updated here.
+
+    The watermark moves to the newest event of the scan, so the scan has to cover
+    every file that is new or changed, wherever it sorts by mtime. A file that may
+    become readable later defers the scan; otherwise its events would end up below
+    the watermark. An access error does so for a limited time, or one file that
+    never becomes readable would stop the device's imports for good.
+    """
+    # Stamped before reading, so a write during the read is seen next time.
+    try:
+        seen = stat_files(tail_device_files(dev, limit=0))
+    except OSError as e:
+        logger.warning("[%s] cannot list files yet, will retry: %s", dev, e)
+        return NewEvents([], None, None, False)
+    files = list(seen)
     if not files:
         logger.debug("[%s] no files found", dev)
         return NewEvents([], None, None, False)
 
     newest = files[-1]
-    try:
-        newest.stat()
-    except FileNotFoundError:
-        logger.debug("[%s] newest file disappeared: %s", dev, newest)
-        return NewEvents([], None, None, False)
-
-    prev_file = state.last_file
-    prev_file_name: Optional[str] = prev_file.name if prev_file is not None else None
+    if state.last_cf == float("-inf"):
+        # First run: only recent files; `events import` is for the history.
+        candidates = files[-tail_limit:]
+    else:
+        candidates = [
+            fp for fp in files if fp == newest or state.seen.get(fp) != seen[fp]
+        ]
     logger.debug(
-        "[%s] newest=%s last_file=%s last_cf=%.3f",
+        "[%s] newest=%s candidates=%d/%d last_cf=%.3f",
         dev,
         newest.name,
-        prev_file_name,
+        len(candidates),
+        len(files),
         state.last_cf,
     )
 
-    candidates = files if state.last_file != newest else [newest]
-
     new_events: list[AppInFocusEventT] = []
-    try:
-        for fp in candidates:
-            for ev in iter_app_in_focus_events(fp):
-                cf = getattr(ev, "cf_absolute_time", None)
-                if cf is None or cf <= state.last_cf:
-                    continue
-                new_events.append(ev)
-    except Exception as e:
-        logger.debug("[%s] read_new_events_for_device(%s) error: %s", dev, newest, e)
-        return NewEvents([], None, None, False)
+    for fp in candidates:
+        try:
+            file_events = [
+                ev
+                for ev in iter_app_in_focus_events(fp)
+                if getattr(ev, "cf_absolute_time", None) is not None
+                and ev.cf_absolute_time > state.last_cf
+            ]
+        except Exception as e:
+            if fp == newest:
+                # Possibly mid-write
+                logger.debug("[%s] newest file %s not readable yet: %s", dev, fp, e)
+                return NewEvents([], None, None, False)
+            if isinstance(e, FileNotFoundError):
+                logger.debug("[%s] file vanished before it was read: %s", dev, fp)
+                del seen[fp]  # still unread if it comes back
+                continue
+            age = time.time() - seen[fp][0] / 1e9
+            now = time.monotonic()
+            retry = age < WATCH_SAFETY_RESCAN_SECONDS or (
+                isinstance(e, OSError)
+                and now - state.access_errors.setdefault(fp, now)
+                < WATCH_ACCESS_ERROR_GRACE_SECONDS
+            )
+            if retry:
+                logger.warning("[%s] cannot read %s yet, will retry: %s", dev, fp, e)
+                return NewEvents([], None, None, False)
+            logger.warning("[%s] skipping unreadable file %s: %s", dev, fp, e)
+            continue
+        state.access_errors.pop(fp, None)
+        new_events.extend(file_events)
 
     if not new_events:
         logger.debug("[%s] no new events in candidates", dev)
-        return NewEvents([], None, None, False)
+        return NewEvents([], seen, None, False)
 
     max_cf = max(getattr(e, "cf_absolute_time", state.last_cf) for e in new_events)
     logger.debug(
@@ -924,7 +980,7 @@ def read_new_events_for_device(
         state.last_cf,
         max_cf,
     )
-    return NewEvents(new_events, newest, max_cf, True)
+    return NewEvents(new_events, seen, max_cf, True)
 
 
 def drain_changed_devices(
@@ -939,15 +995,11 @@ def drain_changed_devices(
 
 def determine_watch_scan_targets(
     *,
-    woke: bool,
+    rescan_due: bool,
     drained_changed: set[DeviceId],
     all_device_ids: Sequence[DeviceId],
 ) -> set[DeviceId]:
-    if drained_changed:
-        return drained_changed
-    if not woke:
-        return set(all_device_ids)
-    return set()
+    return set(all_device_ids) if rescan_due else drained_changed
 
 
 BUCKET_RETRY_MAX_DELAY_SECONDS = 60.0
@@ -1857,6 +1909,9 @@ def cmd_watch(
             if not p:
                 return
             dev_id = Path(p).parent.name  # .../remote/<device_id>/<file>
+            if dev_id not in ids:
+                # e.g. a file moved into a subdirectory of a device stream
+                return
             with changed_lock:
                 changed.add(dev_id)
             wake.set()
@@ -1902,7 +1957,6 @@ def cmd_watch(
         dev: DeviceRuntime(
             device_id=dev,
             state=DeviceState(
-                last_file=None,
                 last_cf=persisted.get(dev, DeviceState()).last_cf,
                 last_advance_wall=time.monotonic(),
                 open_interval=persisted.get(dev, DeviceState()).open_interval,
@@ -1921,7 +1975,9 @@ def cmd_watch(
         changed.update(ids)
     wake.set()
 
-    # main loop (purely event-driven: no timeout polling)
+    # main loop: event-driven, plus a rescan of all devices for deferred scans and
+    # missed notifications. Its deadline is fixed, so events cannot postpone it.
+    next_rescan = time.monotonic() + WATCH_SAFETY_RESCAN_SECONDS
     with client:
         try:
             # Bucket creation blocks until aw-server answers, so the watcher can
@@ -1931,23 +1987,21 @@ def cmd_watch(
             ).items():
                 runtimes[dev].bucket_id = ensured_bucket
             while True:
-                woke = wake.wait(timeout=WATCH_SAFETY_RESCAN_SECONDS)
-                if woke:
+                if wake.wait(timeout=max(0.0, next_rescan - time.monotonic())):
                     wake.clear()
 
+                rescan_due = time.monotonic() >= next_rescan
+                if rescan_due:
+                    next_rescan = time.monotonic() + WATCH_SAFETY_RESCAN_SECONDS
                 to_scan = determine_watch_scan_targets(
-                    woke=woke,
+                    rescan_due=rescan_due,
                     drained_changed=drain_changed_devices(changed, changed_lock),
                     all_device_ids=ids,
                 )
                 if not to_scan:
                     continue  # spurious wake-ups; loop again
-                if not woke:
-                    logger.debug(
-                        "Safety rescan triggered after %.1fs idle; devices=%s",
-                        WATCH_SAFETY_RESCAN_SECONDS,
-                        sorted(to_scan),
-                    )
+                if rescan_due:
+                    logger.debug("Safety rescan; devices=%s", sorted(to_scan))
 
                 need_flush = False
                 for dev in to_scan:
@@ -1955,6 +2009,8 @@ def cmd_watch(
                     res = read_new_events_for_device(dev, state)
 
                     if not res.events:
+                        if res.seen is not None:
+                            state.seen = res.seen
                         continue
 
                     # Ensure chronological order for stitching
@@ -1993,8 +2049,8 @@ def cmd_watch(
                             schedule_retry(dev)
                             continue
 
-                    if res.new_last_file is not None:
-                        state.last_file = res.new_last_file
+                    if res.seen is not None:
+                        state.seen = res.seen
                     if res.new_last_cf is not None:
                         state.last_cf = res.new_last_cf
                     state.open_interval = open_interval
