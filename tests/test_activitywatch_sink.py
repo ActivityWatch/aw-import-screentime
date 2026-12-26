@@ -8,7 +8,6 @@ from aw_core.models import Event
 import aw_import_screentime.__main__ as mod
 from aw_import_screentime.__main__ import ActivityWatchSink
 
-
 UTC = timezone.utc
 
 
@@ -206,3 +205,137 @@ def test_ensure_buckets_blocking_raises_on_non_transient_error() -> None:
 
     assert sink.calls == ["a"]
     assert slept == []
+
+
+def test_emit_skips_clipped_rerun_covered_by_existing_event() -> None:
+    # `events import --since 24h` on a schedule: each run clips the boundary
+    # interval to a later start, so its exact key no longer matches.
+    bucket = "bucket-clipped"
+    existing = make_event(
+        datetime(2026, 5, 6, 12, 0, tzinfo=UTC), 3600, "com.example.app"
+    )
+    clipped = make_event(
+        existing.timestamp + timedelta(minutes=20), 2400, "com.example.app"
+    )
+    client = FakeActivityWatchClient(existing_events={bucket: [existing]})
+    sink = ActivityWatchSink(client)
+
+    inserted = sink.emit(bucket, [clipped])
+
+    assert inserted == 0
+    assert client.insert_events_calls == []
+
+
+def test_emit_keeps_events_not_fully_covered_by_same_app() -> None:
+    bucket = "bucket-partial"
+    existing = make_event(
+        datetime(2026, 5, 6, 12, 0, tzinfo=UTC), 3600, "com.example.app"
+    )
+    other_app = make_event(
+        existing.timestamp + timedelta(minutes=10), 60, "com.example.other"
+    )
+    extends_past = make_event(
+        existing.timestamp + timedelta(minutes=50), 1200, "com.example.app"
+    )
+    client = FakeActivityWatchClient(existing_events={bucket: [existing]})
+    sink = ActivityWatchSink(client)
+
+    inserted = sink.emit(bucket, [other_app, extends_past])
+
+    assert inserted == 2
+
+
+def test_emit_inserts_only_uncovered_part_when_rerun_widens_window() -> None:
+    # `--since 1h` stored the boundary interval clipped to [12:40, 13:00];
+    # a later `--since 24h` yields the full [12:00, 13:00].
+    bucket = "bucket-widened"
+    clipped = make_event(
+        datetime(2026, 5, 6, 12, 40, tzinfo=UTC), 1200, "com.example.app"
+    )
+    full = make_event(datetime(2026, 5, 6, 12, 0, tzinfo=UTC), 3600, "com.example.app")
+    client = FakeActivityWatchClient(existing_events={bucket: [clipped]})
+    sink = ActivityWatchSink(client)
+
+    inserted = sink.emit(bucket, [full])
+
+    assert inserted == 1
+    ((_, sent),) = client.insert_events_calls
+    assert sent[0].timestamp == full.timestamp
+    assert sent[0].duration == timedelta(minutes=40)
+    assert sent[0].data == full.data
+
+
+def test_emit_trims_partial_same_app_overlap() -> None:
+    bucket = "bucket-trim"
+    existing = make_event(
+        datetime(2026, 5, 6, 12, 0, tzinfo=UTC), 3600, "com.example.app"
+    )
+    extends_past = make_event(
+        existing.timestamp + timedelta(minutes=50), 1200, "com.example.app"
+    )
+    client = FakeActivityWatchClient(existing_events={bucket: [existing]})
+    sink = ActivityWatchSink(client)
+
+    assert sink.emit(bucket, [extends_past]) == 1
+    ((_, sent),) = client.insert_events_calls
+    assert sent[0].timestamp == datetime(2026, 5, 6, 13, 0, tzinfo=UTC)
+    assert sent[0].duration == timedelta(minutes=10)
+
+
+def _brute_force_uncovered(span, seen):
+    pieces = [(span[0], span[1])]
+    for seen_start, seen_end, seen_app in seen:
+        if seen_app != span[2]:
+            continue
+        remaining = []
+        for start, end in pieces:
+            if seen_end <= start or end <= seen_start:
+                remaining.append((start, end))
+                continue
+            if start < seen_start:
+                remaining.append((start, seen_start))
+            if seen_end < end:
+                remaining.append((seen_end, end))
+        pieces = remaining
+    return pieces
+
+
+def test_seen_spans_index_matches_a_full_scan() -> None:
+    import random
+
+    from aw_import_screentime.__main__ import _SeenSpans
+
+    rng = random.Random(7)
+    origin = datetime(2026, 5, 6, tzinfo=UTC)
+
+    def random_span():
+        start = origin + timedelta(seconds=rng.randrange(0, 600))
+        # Mixed lengths, including one long span that stored spans may nest in.
+        length = timedelta(seconds=rng.choice([0, 5, 30, 120, 400]))
+        return (start, start + length, rng.choice(["a", "b", None]))
+
+    for _ in range(200):
+        stored = [random_span() for _ in range(rng.randrange(0, 25))]
+        index = _SeenSpans(stored)
+        for _ in range(10):
+            span = random_span()
+            assert index.uncovered(span) == _brute_force_uncovered(span, stored)
+            index.add(span)
+            stored.append(span)
+
+
+def test_emit_scales_to_a_large_first_import() -> None:
+    # Each event used to be compared against every accepted span (O(N^2)).
+    import time
+
+    start = datetime(2026, 5, 6, tzinfo=UTC)
+    events = [
+        make_event(start + timedelta(minutes=i), 30, f"app.{i % 5}")
+        for i in range(30_000)
+    ]
+    client = FakeActivityWatchClient()
+    began = time.monotonic()
+
+    assert ActivityWatchSink(client).emit("bucket-big", events) == 30_000
+
+    assert time.monotonic() - began < 5

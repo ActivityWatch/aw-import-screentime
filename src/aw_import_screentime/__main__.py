@@ -7,6 +7,7 @@ import sqlite3
 import shutil
 import threading
 import time
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from datetime import tzinfo as dt_tzinfo
@@ -54,6 +55,7 @@ Storefronts: TypeAlias = Sequence[Storefront]
 Events: TypeAlias = list[Event]
 Watermarks: TypeAlias = dict[DeviceId, float]
 EventIdentity: TypeAlias = tuple[str, Optional[int], Optional[str]]
+EventSpan: TypeAlias = tuple[datetime, datetime, Optional[str]]
 
 # --------------------------------------------------------------------------------------
 # Version
@@ -529,15 +531,14 @@ class ActivityWatchSink:
             logger.debug("Bucket %s already exists (status=%s)", bucket_id, status)
         return bucket_id
 
-    def _load_existing_event_keys(
+    def _load_existing_events(
         self,
         bucket: str,
         *,
         start: datetime,
         end: datetime,
-    ) -> set[EventIdentity]:
-        existing = self.client.get_events(bucket, start=start, end=end)
-        return {_event_identity_key(event) for event in existing}
+    ) -> list[Event]:
+        return list(self.client.get_events(bucket, start=start, end=end))
 
     def emit(self, bucket: str, events: Sequence[Event]) -> int:
         """
@@ -550,17 +551,37 @@ class ActivityWatchSink:
             return 0
 
         start, end = _event_time_window(events)
-        existing_keys = self._load_existing_event_keys(bucket, start=start, end=end)
+        existing = self._load_existing_events(bucket, start=start, end=end)
 
         deduped: list[Event] = []
-        seen_keys = set(existing_keys)
+        seen_keys = {_event_identity_key(event) for event in existing}
+        # A rerun with a different --since clips the boundary interval, so its
+        # exact key differs from the stored event. A later cutoff yields a
+        # sub-span of the stored copy; an earlier one yields a wider span that
+        # contains it. Insert only the parts no stored same-app event covers.
+        seen_spans = _SeenSpans(_event_span(event) for event in existing)
         skipped_duplicates = 0
         for event in events:
             key = _event_identity_key(event)
+            span = _event_span(event)
             if key in seen_keys:
                 skipped_duplicates += 1
                 continue
-            deduped.append(event)
+            pieces = seen_spans.uncovered(span)
+            if not pieces:
+                skipped_duplicates += 1
+                continue
+            for piece_start, piece_end in pieces:
+                if (piece_start, piece_end) == (span[0], span[1]):
+                    piece = event
+                else:
+                    piece = Event(
+                        timestamp=piece_start,
+                        duration=piece_end - piece_start,
+                        data=event.data,
+                    )
+                deduped.append(piece)
+                seen_spans.add((piece_start, piece_end, span[2]))
             seen_keys.add(key)
 
         if not deduped:
@@ -593,6 +614,64 @@ def _event_identity_key(event: Event) -> EventIdentity:
     app_name = str(app) if app is not None else None
     timestamp = event.timestamp.astimezone(UTC).isoformat()
     return (timestamp, _event_duration_microseconds(event), app_name)
+
+
+def _event_span(event: Event) -> EventSpan:
+    data = event.data if isinstance(event.data, dict) else {}
+    app = data.get("app")
+    start = event.timestamp
+    end = start + (event.duration or timedelta(0))
+    return (start, end, str(app) if app is not None else None)
+
+
+class _SeenSpans:
+    """Stored spans indexed per app and sorted by start, so a lookup only
+    visits spans that can overlap instead of scanning every stored event."""
+
+    def __init__(self, spans: Iterable[EventSpan]) -> None:
+        self._starts: dict[Optional[str], list[datetime]] = {}
+        self._spans: dict[Optional[str], list[tuple[datetime, datetime]]] = {}
+        self._max_length: dict[Optional[str], timedelta] = {}
+        grouped: dict[Optional[str], list[tuple[datetime, datetime]]] = {}
+        for start, end, app in spans:
+            grouped.setdefault(app, []).append((start, end))
+        for app, app_spans in grouped.items():
+            app_spans.sort()
+            self._spans[app] = app_spans
+            self._starts[app] = [start for start, _ in app_spans]
+            self._max_length[app] = max(end - start for start, end in app_spans)
+
+    def add(self, span: EventSpan) -> None:
+        start, end, app = span
+        starts = self._starts.setdefault(app, [])
+        index = bisect_right(starts, start)
+        starts.insert(index, start)
+        self._spans.setdefault(app, []).insert(index, (start, end))
+        self._max_length[app] = max(self._max_length.get(app, end - start), end - start)
+
+    def uncovered(self, span: EventSpan) -> list[tuple[datetime, datetime]]:
+        """Parts of *span* that no stored span of the same app overlaps."""
+        span_start, span_end, app = span
+        pieces = [(span_start, span_end)]
+        starts = self._starts.get(app)
+        if not starts:
+            return pieces
+        # A stored span overlaps only if it starts before span_end and ends
+        # after span_start, i.e. starts after span_start - longest stored span.
+        low = bisect_left(starts, span_start - self._max_length[app])
+        high = bisect_left(starts, span_end)
+        for seen_start, seen_end in self._spans[app][low:high]:
+            remaining: list[tuple[datetime, datetime]] = []
+            for start, end in pieces:
+                if seen_end <= start or end <= seen_start:
+                    remaining.append((start, end))
+                    continue
+                if start < seen_start:
+                    remaining.append((start, seen_start))
+                if seen_end < end:
+                    remaining.append((seen_end, end))
+            pieces = remaining
+        return pieces
 
 
 def _event_time_window(events: Sequence[Event]) -> tuple[datetime, datetime]:
