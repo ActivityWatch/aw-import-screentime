@@ -493,3 +493,26 @@ def test_watch_warns_when_the_final_save_fails(
         run_watch(tmp_path, monkeypatch, ["device-a"], read_fn=read_fn)
 
     assert "Final state save on exit failed" in caplog.text
+
+
+def test_watch_saves_a_finished_device_when_a_later_device_is_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state_paths: Path
+) -> None:
+    def read_fn(device_id, state, **kwargs):
+        if device_id == "device-a":
+            return mod.NewEvents(
+                [make_focus_event("com.example.a", 200.0, True)],
+                tmp_path / "segb-file",
+                200.0,
+                True,
+            )
+        # Ctrl+C lands while device-b is read, before the device loop ends.
+        raise KeyboardInterrupt
+
+    # The scan targets are a set; pin the order so device-a is read first.
+    monkeypatch.setattr(
+        mod, "determine_watch_scan_targets", lambda **kw: ["device-a", "device-b"]
+    )
+    run_watch(tmp_path, monkeypatch, ["device-a", "device-b"], read_fn=read_fn)
+
+    assert mod.load_device_states()["device-a"].last_cf == 200.0

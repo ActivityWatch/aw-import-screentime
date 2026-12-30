@@ -2121,7 +2121,6 @@ def cmd_watch(
                 if rescan_due:
                     logger.debug("Safety rescan; devices=%s", sorted(to_scan))
 
-                need_flush = False
                 for dev in to_scan:
                     state = runtimes[dev].state
                     res = read_new_events_for_device(dev, state)
@@ -2174,11 +2173,12 @@ def cmd_watch(
                     state.open_interval = open_interval
                     state.last_advance_wall = time.monotonic()
                     if res.dirty:
-                        need_flush = True
+                        # Pending at once, not after the device loop: an exit
+                        # while a later device is read must still save this one.
+                        flush_pending = True
 
                 # A failed save stays pending: the in-memory watermark has already
                 # moved, so an idle rescan would not mark it dirty again.
-                flush_pending = flush_pending or need_flush
                 if flush_pending and time.monotonic() >= next_save_attempt:
                     # Merge over the *current* on-disk state (under the state
                     # lock) so devices not watched in this run, or advanced by a
