@@ -3,11 +3,15 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import os
 import sqlite3
 import shutil
+import tempfile
 import threading
 import time
 from bisect import bisect_left, bisect_right
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from datetime import tzinfo as dt_tzinfo
@@ -752,8 +756,40 @@ def tail_device_files(device_id: DeviceId, *, limit: int) -> list[Path]:
 # --------------------------------------------------------------------------------------
 
 
+def _parse_watermark(raw: Any) -> float:
+    """A saved watermark, or -inf (never scanned) if it is missing or invalid.
+
+    NaN is invalid: it compares false against everything, so a NaN on disk would
+    block every later watermark from replacing it.
+    """
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return float("-inf")
+    return float("-inf") if math.isnan(value) else value
+
+
 def load_device_states() -> dict[DeviceId, "DeviceState"]:
-    """Load persisted per-device runtime state from STATE_FILE."""
+    """Load persisted per-device runtime state from STATE_FILE.
+
+    An unreadable file is logged and treated as empty (fine for startup).
+    """
+    try:
+        return _read_device_states()
+    except OSError:
+        logger.warning(
+            "Failed to read watermark state from %s; starting fresh",
+            STATE_FILE,
+            exc_info=True,
+        )
+        return {}
+
+
+def _read_device_states() -> dict[DeviceId, "DeviceState"]:
+    """Read STATE_FILE. A missing, corrupt or unrecognized file reads as empty
+    (the latter two with a warning); an I/O error other than "missing" raises
+    OSError so a merging writer can refuse to overwrite state it could not read.
+    """
     _migrate_legacy_state_file()
     try:
         with STATE_FILE.open("r") as f:
@@ -765,10 +801,7 @@ def load_device_states() -> dict[DeviceId, "DeviceState"]:
                 if not isinstance(raw_state, dict):
                     continue
                 last_cf_raw = raw_state.get("last_cf", float("-inf"))
-                try:
-                    last_cf = float(last_cf_raw)
-                except (TypeError, ValueError):
-                    last_cf = float("-inf")
+                last_cf = _parse_watermark(last_cf_raw)
 
                 open_interval_raw = raw_state.get("open_interval")
                 open_interval: Optional[OpenIntervalState] = None
@@ -792,14 +825,27 @@ def load_device_states() -> dict[DeviceId, "DeviceState"]:
                 )
             return loaded
 
-        raw = data.get("last_cf", {})
+        raw = data.get("last_cf") if isinstance(data, dict) else None
         if isinstance(raw, dict):
+            # Legacy layout: a bare ``last_cf`` map without per-device state.
             return {
-                str(k): DeviceState(last_cf=float(v))
+                str(k): DeviceState(last_cf=_parse_watermark(v))
                 for k, v in raw.items()
             }
+        logger.warning(
+            "Unrecognized watermark state layout in %s; starting fresh",
+            STATE_FILE,
+        )
+    except FileNotFoundError:
+        logger.debug("No prior watermark state at %s; starting fresh", STATE_FILE)
+    except OSError:
+        raise
     except Exception:
-        logger.debug("No prior watermark state or failed to read; starting fresh")
+        logger.warning(
+            "Failed to read watermark state from %s; starting fresh",
+            STATE_FILE,
+            exc_info=True,
+        )
     return {}
 
 
@@ -811,37 +857,103 @@ def load_watermarks() -> Watermarks:
     }
 
 
-def save_device_states(device_states: dict[DeviceId, "DeviceState"]) -> None:
-    """Persist per-device runtime state to STATE_FILE.
-    Logs a warning only once per process if persistence fails.
+@contextmanager
+def _state_lock() -> Iterator[None]:
+    """Serialize read-merge-replace of STATE_FILE across watcher processes.
+
+    Locks the state directory itself (flock), so no extra file shows up next to
+    state.json. Without fcntl (non-POSIX) this degrades to no locking.
     """
     try:
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        devices_payload = {}
-        last_cf_payload = {}
-        for device_id, state in device_states.items():
-            last_cf_payload[device_id] = state.last_cf
-            payload: dict[str, Any] = {"last_cf": state.last_cf}
-            if state.open_interval is not None:
-                payload["open_interval"] = {
-                    "bundle_id": state.open_interval.bundle_id,
-                    "start_cf": state.open_interval.start_cf,
-                }
-            devices_payload[device_id] = payload
-        with STATE_FILE.open("w") as f:
-            json.dump(
-                {
-                    "last_cf": last_cf_payload,
-                    "devices": devices_payload,
-                },
-                f,
-            )
+        import fcntl
+    except ImportError:  # pragma: no cover - ScreenTime is macOS-only
+        yield
+        return
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    fd = os.open(STATE_DIR, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)  # closing releases the flock
+
+
+def save_device_states(
+    device_states: dict[DeviceId, "DeviceState"], *, merge: bool = False
+) -> bool:
+    """Persist per-device runtime state to STATE_FILE.
+
+    With ``merge=True`` the on-disk state is re-read under the state lock and
+    ``device_states`` is applied over it, so concurrent watchers (e.g. one per
+    ``--device``) never overwrite each other's newer progress.
+    Returns whether the state was written. Logs a warning only once per process
+    if persistence fails.
+    """
+    try:
+        with _state_lock():
+            if merge:
+                device_states = _merge_device_states(
+                    _read_device_states(), device_states
+                )
+            _write_device_states(device_states)
+        return True
     except Exception:
         if not getattr(save_device_states, "_warned", False):
             logger.warning(
                 "Failed to persist watermark state to %s", STATE_FILE, exc_info=True
             )
             setattr(save_device_states, "_warned", True)
+        return False
+
+
+def _merge_device_states(
+    on_disk: dict[DeviceId, "DeviceState"],
+    incoming: dict[DeviceId, "DeviceState"],
+) -> dict[DeviceId, "DeviceState"]:
+    """Apply ``incoming`` over ``on_disk`` without ever moving a watermark back.
+
+    A watcher holds a startup copy of devices another watcher may have advanced
+    since; for such a device the saved state (watermark and open interval
+    together) wins.
+    """
+    merged = dict(on_disk)
+    for device_id, state in incoming.items():
+        saved = on_disk.get(device_id)
+        if saved is None or state.last_cf >= saved.last_cf:
+            merged[device_id] = state
+    return merged
+
+
+def _write_device_states(device_states: dict[DeviceId, "DeviceState"]) -> None:
+    devices_payload = {}
+    last_cf_payload = {}
+    for device_id, state in device_states.items():
+        last_cf_payload[device_id] = state.last_cf
+        payload: dict[str, Any] = {"last_cf": state.last_cf}
+        if state.open_interval is not None:
+            payload["open_interval"] = {
+                "bundle_id": state.open_interval.bundle_id,
+                "start_cf": state.open_interval.start_cf,
+            }
+        devices_payload[device_id] = payload
+    # Write to a private temp file (mkstemp creates it 0600, regardless of
+    # umask) and atomically replace, so a crash or full disk mid-write never
+    # leaves a truncated state file and the file is never world-readable.
+    fd, tmp_name = tempfile.mkstemp(
+        dir=STATE_DIR, prefix=f".{STATE_FILE.name}.", suffix=".tmp"
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(
+                {"last_cf": last_cf_payload, "devices": devices_payload},
+                f,
+            )
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, STATE_FILE)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def save_watermarks(last_cf: Watermarks) -> None:
@@ -1815,6 +1927,10 @@ def cmd_file(
 # --------------------------------------------------------------------------------------
 
 RETRY_DELAY_SECONDS = 5.0
+# A failed state save is retried on this interval rather than on every scan:
+# a persistent failure (unreadable state.json, full disk) would otherwise log
+# the same traceback on every file notification.
+SAVE_RETRY_SECONDS = 60.0
 
 
 @app.command("watch")
@@ -1978,6 +2094,8 @@ def cmd_watch(
     # main loop: event-driven, plus a rescan of all devices for deferred scans and
     # missed notifications. Its deadline is fixed, so events cannot postpone it.
     next_rescan = time.monotonic() + WATCH_SAFETY_RESCAN_SECONDS
+    flush_pending = False
+    next_save_attempt = 0.0
     with client:
         try:
             # Bucket creation blocks until aw-server answers, so the watcher can
@@ -2003,7 +2121,6 @@ def cmd_watch(
                 if rescan_due:
                     logger.debug("Safety rescan; devices=%s", sorted(to_scan))
 
-                need_flush = False
                 for dev in to_scan:
                     state = runtimes[dev].state
                     res = read_new_events_for_device(dev, state)
@@ -2056,11 +2173,36 @@ def cmd_watch(
                     state.open_interval = open_interval
                     state.last_advance_wall = time.monotonic()
                     if res.dirty:
-                        need_flush = True
+                        # Pending at once, not after the device loop: an exit
+                        # while a later device is read must still save this one.
+                        flush_pending = True
 
-                if need_flush:
-                    save_device_states({d: rt.state for d, rt in runtimes.items()})
+                # A failed save stays pending: the in-memory watermark has already
+                # moved, so an idle rescan would not mark it dirty again.
+                if flush_pending and time.monotonic() >= next_save_attempt:
+                    # Merge over the *current* on-disk state (under the state
+                    # lock) so devices not watched in this run, or advanced by a
+                    # concurrent watcher, keep their newer progress.
+                    flush_pending = not save_device_states(
+                        {d: rt.state for d, rt in runtimes.items()}, merge=True
+                    )
+                    if flush_pending:
+                        next_save_attempt = time.monotonic() + SAVE_RETRY_SECONDS
         finally:
+            # Ctrl+C (or any exit) during the retry wait must not drop progress
+            # that is only in memory: make one last attempt to save it.
+            if flush_pending:
+                try:
+                    if not save_device_states(
+                        {d: rt.state for d, rt in runtimes.items()}, merge=True
+                    ):
+                        # The one-time save warning was already used up.
+                        logger.warning(
+                            "Final state save on exit failed; unsaved progress"
+                            " may be replayed or lost on restart"
+                        )
+                except Exception:
+                    logger.exception("Final state save on exit failed")
             # Clean shutdown of observer if it was started
             if observer is not None:
                 observer.stop()
