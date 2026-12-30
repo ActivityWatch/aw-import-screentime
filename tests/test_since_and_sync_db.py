@@ -16,7 +16,10 @@ def test_day_names_mean_start_of_that_day(value, days_back, tz):
     assert since == day.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
-def test_naive_since_is_read_in_utc_when_tz_is_utc():
+def test_naive_since_is_read_in_utc_when_tz_is_utc(monkeypatch):
+    # On a UTC machine the local zone and UTC give the same answer
+    monkeypatch.setenv("TZ", "America/New_York")
+
     since = m.parse_since("2025-10-25 12:00", tzinfo=timezone.utc)
 
     assert since == datetime(2025, 10, 25, 12, tzinfo=timezone.utc)
