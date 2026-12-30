@@ -8,6 +8,7 @@ import shutil
 import threading
 import time
 from bisect import bisect_left, bisect_right
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from datetime import tzinfo as dt_tzinfo
@@ -199,14 +200,26 @@ def parse_since(value: Optional[str], *, tzinfo: dt_tzinfo) -> Optional[datetime
     if not value:
         return None
 
-    dt = dateparser.parse(
-        value.strip(),
-        settings={
-            "RELATIVE_BASE": datetime.now(tzinfo),
-            "PREFER_DATES_FROM": "past",
-            "RETURN_AS_TIMEZONE_AWARE": True,
-        },
-    )
+    text = value.strip()
+    now = datetime.now(tzinfo)
+
+    # dateparser reads a bare "today" as "right now" and "yesterday" as "24 hours
+    # ago", but as a lower bound they mean the start of that day.
+    days_back = {"today": 0, "yesterday": 1}.get(text.lower())
+    if days_back is not None:
+        day = now - timedelta(days=days_back)
+        return day.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    settings = {
+        "RELATIVE_BASE": now,
+        "PREFER_DATES_FROM": "past",
+        "RETURN_AS_TIMEZONE_AWARE": True,
+    }
+    # Values without an offset default to the machine's local zone.
+    if tzinfo == UTC:
+        settings["TIMEZONE"] = "UTC"
+
+    dt = dateparser.parse(text, settings=settings)
     if not dt:
         raise typer.BadParameter(f"Invalid --since value: {value!r}")
     return dt.astimezone(tzinfo)
@@ -686,21 +699,29 @@ def _event_time_window(events: Sequence[Event]) -> tuple[datetime, datetime]:
 # --------------------------------------------------------------------------------------
 
 
+def _read_rows(uri: str, query: str, params: tuple) -> list[sqlite3.Row]:
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        return conn.execute(query, params).fetchall()
+
+
 def get_device_ids(db_path: Path, platform: int = 2) -> list[DeviceId]:
     """Return device_identifiers from DevicePeer for a given Apple platform (2=iOS)."""
     if not db_path.exists():
         logger.warning("Sync DB not found at %s", db_path)
         return []
-    uri = f"file:{db_path.as_posix()}?mode=ro&immutable=1"
-    with sqlite3.connect(uri, uri=True) as conn:
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute(
-            "SELECT DISTINCT device_identifier AS device_id FROM DevicePeer WHERE platform = ?;",
-            (platform,),
-        ).fetchall()
-        devices = [row["device_id"] for row in rows]
-        logger.info("Found %d device(s) for platform %s", len(devices), platform)
-        return devices
+    query = "SELECT DISTINCT device_identifier AS device_id FROM DevicePeer WHERE platform = ?;"
+    uri = f"file:{db_path.as_posix()}?mode=ro"
+    try:
+        rows = _read_rows(uri, query, (platform,))
+    except sqlite3.OperationalError as e:
+        # immutable=1 skips locking, but also ignores rows still in the -wal file,
+        # so only use it when a normal read-only open does not work.
+        logger.warning("Reading %s as immutable: %s", db_path, e)
+        rows = _read_rows(f"{uri}&immutable=1", query, (platform,))
+    devices = [row["device_id"] for row in rows]
+    logger.info("Found %d device(s) for platform %s", len(devices), platform)
+    return devices
 
 
 def iter_device_files(device_id: DeviceId) -> Iterator[Path]:
