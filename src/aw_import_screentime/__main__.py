@@ -11,7 +11,6 @@ from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from datetime import tzinfo as dt_tzinfo
-from functools import lru_cache
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -1095,75 +1094,76 @@ def iter_app_in_focus_events(file_path: Path) -> Iterator[AppInFocusEventT]:
 # Title enrichment (iTunes Search API)
 # --------------------------------------------------------------------------------------
 
-# Per-run caches (per-storefront titles) — bounded via LRU for HTTP calls
+# Per-run caches (per-storefront titles)
 TitleCache: TypeAlias = dict[BundleId, dict[Storefront, str]]
 _BUNDLE_TITLE_POS: TitleCache = {}  # bundle_id -> {storefront: title}
-
-# --- iTunes API helpers and LRU cache ---
+_TITLE_MISS: set[tuple[str, str]] = set()  # (bundle_id, country) with no result
 
 _session = requests.Session()
+ITUNES_BATCH_SIZE = 20
 
 
-@lru_cache(maxsize=4096)
-def _itunes_lookup(bundle_id: str, country: str) -> Optional[str]:
+class _ITunesRateLimited(Exception):
+    pass
+
+
+def _itunes_lookup_titles(bundle_ids: Sequence[str], country: str) -> dict[str, str]:
+    """Return titles by lowercased bundle id; iTunes ignores case and answers with its own."""
     resp = _session.get(
         "https://itunes.apple.com/lookup",
-        params={"bundleId": bundle_id, "country": country},
-        timeout=2.0,
+        params={"bundleId": ",".join(bundle_ids), "country": country},
+        timeout=2.0 if len(bundle_ids) == 1 else 5.0,
     )
-    # Treat typical transient statuses as retryable (do not cache as negative)
-    if resp.status_code in (429, 500, 502, 503, 504):
-        raise RuntimeError("transient")
+    if resp.status_code == 429:
+        raise _ITunesRateLimited()
     resp.raise_for_status()
-    payload = resp.json()
-    if int(payload.get("resultCount", 0) or 0) > 0:
-        first = (payload.get("results") or [{}])[0]
-        return first.get("trackName") or first.get("trackCensoredName")
-    return None
+    found: dict[str, str] = {}
+    for item in resp.json().get("results") or []:
+        bid = item.get("bundleId")
+        title = item.get("trackName") or item.get("trackCensoredName")
+        if bid and title:
+            found[str(bid).lower()] = str(title)
+    return found
 
 
-def lookup_app_title(
-    bundle_id: BundleId,
+def _lookup_titles_for_bundles(
+    bundle_ids: Sequence[BundleId],
     *,
     storefronts: Storefronts,
-) -> Optional[str]:
-    """
-    Resolve a human-friendly app title from an iOS bundle identifier using the iTunes Search API,
-    trying storefronts in order until one matches.
-    """
-    if not bundle_id:
-        return None
-
-    cached_map = _BUNDLE_TITLE_POS.get(bundle_id)
-    if cached_map:
-        for c in (cc.strip().lower() for cc in storefronts if cc and cc.strip()):
-            title = cached_map.get(c)
-            if title:
-                return title
-        for title in cached_map.values():
-            return title
-
-    for c in (cc.strip().lower() for cc in storefronts if cc and cc.strip()):
-        if len(c) != 2 or not c.isalpha():
-            logger.debug("Skipping invalid storefront code: %r", c)
+) -> None:
+    unresolved = [b for b in bundle_ids if b]
+    for country in storefronts:
+        if not unresolved:
+            return
+        if len(country) != 2 or not country.isalpha():
+            logger.debug("Skipping invalid storefront code: %r", country)
             continue
-        try:
-            title = _itunes_lookup(bundle_id, c)
-        except RuntimeError:
-            # transient error; try next storefront without caching a negative
-            continue
-        except requests.RequestException as exc:
-            logger.debug("iTunes lookup network error: %s in %s: %s", bundle_id, c, exc)
-            continue
-        if title:
-            bucket = _BUNDLE_TITLE_POS.get(bundle_id)
-            if bucket is None:
-                bucket = {}
-                _BUNDLE_TITLE_POS[bundle_id] = bucket
-            bucket[c] = title
-            logger.debug("Resolved: %s (%s) → %s", bundle_id, c, title)
-            return title
-    return None
+        to_ask = [b for b in unresolved if (b, country) not in _TITLE_MISS]
+        still: list[BundleId] = [b for b in unresolved if (b, country) in _TITLE_MISS]
+        chunks = [
+            to_ask[i : i + ITUNES_BATCH_SIZE] for i in range(0, len(to_ask), ITUNES_BATCH_SIZE)
+        ]
+        while chunks:
+            chunk = chunks.pop(0)
+            try:
+                found = _itunes_lookup_titles(chunk, country)
+            except _ITunesRateLimited:
+                return
+            except requests.RequestException as exc:
+                logger.debug("iTunes lookup failed: %s in %s: %s", chunk, country, exc)
+                if len(chunk) > 1:
+                    chunks[:0] = [[b] for b in chunk]
+                else:
+                    still.extend(chunk)
+                continue
+            for bid in chunk:
+                title = found.get(bid.lower())
+                if title:
+                    _BUNDLE_TITLE_POS.setdefault(bid, {})[country] = title
+                else:
+                    _TITLE_MISS.add((bid, country))
+                    still.append(bid)
+        unresolved = still
 
 
 def enrich_events_with_titles(
@@ -1181,17 +1181,15 @@ def enrich_events_with_titles(
         for ev in events
         if isinstance(ev.data, dict) and ev.data.get("app")
     }
+    normalized_storefronts = [s.strip().lower() for s in storefronts if s and s.strip()]
+    need_lookup: list[BundleId] = []
     for b in bundles:
         title_map = _BUNDLE_TITLE_POS.get(b)
-        need_lookup = True
-        if title_map:
-            for cc in (s.strip().lower() for s in storefronts if s and s.strip()):
-                if title_map.get(cc):
-                    need_lookup = False
-                    break
-        if need_lookup:
-            # Best-effort, shorter timeout for hot paths
-            lookup_app_title(b, storefronts=storefronts)
+        if title_map and any(title_map.get(cc) for cc in normalized_storefronts):
+            continue
+        need_lookup.append(b)
+    if need_lookup:
+        _lookup_titles_for_bundles(need_lookup, storefronts=normalized_storefronts)
     for ev in events:
         if not isinstance(ev.data, dict):
             continue
@@ -1202,7 +1200,7 @@ def enrich_events_with_titles(
         if title_map:
             # Prefer the first requested storefront with a cached hit
             chosen: Optional[str] = None
-            for cc in (s.strip().lower() for s in storefronts if s and s.strip()):
+            for cc in normalized_storefronts:
                 chosen = title_map.get(cc)
                 if chosen:
                     break
