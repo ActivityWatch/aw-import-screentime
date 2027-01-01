@@ -43,8 +43,8 @@ def _install_fake_session(monkeypatch, handler):
             return handler(dict(params or {}), len(calls))
 
     monkeypatch.setattr(mod, "_session", FakeSession())
-    mod._BUNDLE_TITLE_POS.clear()
-    mod._TITLE_MISS.clear()
+    monkeypatch.setattr(mod, "_BUNDLE_TITLE_POS", {})
+    monkeypatch.setattr(mod, "_TITLE_MISS", set())
     return calls
 
 
@@ -198,3 +198,34 @@ def test_429_during_single_fallback_stops(monkeypatch):
     # 1 failed batch + 1 single that got 429, then stop
     assert len(calls) == 2
     assert len(_ids(calls[1])) == 1
+
+
+def _found(params):
+    return FakeResp(
+        200,
+        {"results": [{"bundleId": b, "trackName": f"Title {b}"} for b in _ids({"params": params})]},
+    )
+
+
+def test_many_apps_are_split_into_batches(monkeypatch):
+    calls = _install_fake_session(monkeypatch, lambda params, n: _found(params))
+    ids = [f"com.app{i}" for i in range(41)]
+    events = _events(*ids)
+
+    mod.enrich_events_with_titles(events, storefronts=["us"])
+
+    assert [len(_ids(c)) for c in calls] == [20, 20, 1]
+    assert sorted(b for c in calls for b in _ids(c)) == sorted(ids)
+    assert [e.data["title"] for e in events] == [f"Title {b}" for b in ids]
+
+
+def test_429_in_a_later_batch_keeps_earlier_titles(monkeypatch):
+    calls = _install_fake_session(
+        monkeypatch, lambda params, n: _found(params) if n == 1 else FakeResp(429, {})
+    )
+    events = _events(*(f"com.app{i}" for i in range(41)))
+
+    mod.enrich_events_with_titles(events, storefronts=["us"])
+
+    assert len(calls) == 2
+    assert {e.data["app"] for e in events if "title" in e.data} == set(_ids(calls[0]))

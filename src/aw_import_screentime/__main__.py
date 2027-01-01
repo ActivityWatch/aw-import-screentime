@@ -1101,7 +1101,6 @@ _TITLE_MISS: set[tuple[str, str]] = set()  # (bundle_id, country) with no result
 
 _session = requests.Session()
 ITUNES_BATCH_SIZE = 20
-ITUNES_TIMEOUT_SECONDS = 5.0
 
 
 class _ITunesRateLimited(Exception):
@@ -1113,7 +1112,7 @@ def _itunes_lookup_titles(bundle_ids: Sequence[str], country: str) -> dict[str, 
     resp = _session.get(
         "https://itunes.apple.com/lookup",
         params={"bundleId": ",".join(bundle_ids), "country": country},
-        timeout=ITUNES_TIMEOUT_SECONDS,
+        timeout=2.0 if len(bundle_ids) == 1 else 5.0,
     )
     if resp.status_code == 429:
         raise _ITunesRateLimited()
