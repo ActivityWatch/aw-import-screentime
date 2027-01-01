@@ -99,13 +99,21 @@ def test_an_unreadable_file_does_not_stop_the_other_files_or_devices(tmp_path, s
     assert devices == {"dev1": (1, {"com.a": 60.0}), "dev2": (0, {"com.b": 30.0})}
 
 
-def test_no_interval_is_stitched_across_an_unreadable_file(tmp_path, streams):
-    write_segb(streams / "dev1" / "100", [pb("com.a", BASE_CF)], mtime=1_000)
-    (streams / "dev1" / "200").write_bytes(b"")
-    os.utime(streams / "dev1" / "200", (2_000, 2_000))
-    write_segb(streams / "dev1" / "300", session("com.b", 7200, 7260), mtime=3_000)
+@pytest.mark.parametrize("unreadable_mtime", [500, 2_000, 9_000])
+@pytest.mark.parametrize("last_mtime", [700, 3_000])
+def test_no_interval_is_stitched_across_an_unreadable_file(
+    tmp_path, streams, unreadable_mtime, last_mtime
+):
+    # Whatever the modification times say about where the gap is.
+    dev = streams / "dev1"
+    write_segb(
+        dev / "100", [*session("com.a", 0, 60), pb("com.a", BASE_CF + 100)], mtime=1_000
+    )
+    (dev / "200").write_bytes(b"")
+    os.utime(dev / "200", (unreadable_mtime, unreadable_mtime))
+    write_segb(dev / "300", session("com.b", 7200, 7260), mtime=last_mtime)
     _, devices = preview(tmp_path)
-    assert devices["dev1"] == (1, {"com.b": 60.0})
+    assert devices["dev1"] == (1, {"com.a": 60.0, "com.b": 60.0})
 
 
 def test_exit_code_is_1_if_no_file_could_be_read(tmp_path, streams):

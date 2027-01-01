@@ -282,4 +282,4 @@ ActivityWatch production data in tests, fixtures, issues, or pull requests.
 
 - **The Biome folders are empty.** Unlock Screen Time, enable “Share Across Devices” on both macOS and iOS, then give iCloud a few minutes to sync. You can verify files are present with `ls ~/Library/Biome/streams/restricted/App.InFocus/remote`.
 - **Permission denied when reading Biome.** Confirm your shell or IDE already has Full Disk Access (System Settings → Privacy & Security → Full Disk Access). Restart the terminal after granting access.
-- **`files_unreadable` is not 0 after `events preview` or `events import`.** Those files were skipped, and no interval was built across the gap they leave. Apple may still have been writing them, so run the command again. If none of the files could be read, the exit code is 1.
+- **`files_unreadable` is not 0 after `events preview` or `events import`.** Those files were skipped. Apple may still have been writing them, so run the command again. Until they can be read, an app that was open from one file into the next is left out too, because nothing says where the gap is. If none of the files could be read, the exit code is 1.

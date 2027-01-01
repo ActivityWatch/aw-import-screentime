@@ -1376,18 +1376,21 @@ def build_stitched_events_for_files(
     With `unreadable`, files that cannot be read are added to it and skipped;
     without it, the first one raises.
     """
-    # A skipped file leaves a gap. Stitch each side on its own, or the app in
-    # front before the gap would seem to have stayed there until after it.
-    runs: list[list[AppInFocusEventT]] = [[]]
+    runs: list[list[AppInFocusEventT]] = []
+    skipped = False
     for fp in files:
         try:
-            runs[-1].extend(list(iter_app_in_focus_events(fp)))
+            runs.append(list(iter_app_in_focus_events(fp)))
         except Exception as e:
             if unreadable is None:
                 raise
             logger.warning("skipping unreadable file %s: %s", fp, e)
             unreadable.append(fp)
-            runs.append([])
+            skipped = True
+    if not skipped:
+        runs = [[ev for run in runs for ev in run]]
+    # else: nothing says which period a skipped file covers. Stitch each file on its
+    # own, or the app in front before the gap would seem to stay there until after it.
 
     events: Events = []
     for run in runs:
