@@ -162,6 +162,9 @@ def init_logging(level: str) -> None:
 # Biome base paths
 # --------------------------------------------------------------------------------------
 APPLE_EPOCH_OFFSET = 978307200  # CFAbsoluteTime offset to Unix epoch (s)
+# DevicePeer platform codes used for iPhones and iPads, in order of preference.
+MOBILE_PLATFORMS = (2, 1)
+
 # Upper bound for a single stitched foreground interval. When a device stops
 # syncing while an app is frontmost, the closing event only arrives once syncing
 # resumes, so the interval would otherwise span the entire gap.
@@ -702,6 +705,24 @@ def get_device_ids(db_path: Path, platform: int = 2) -> list[DeviceId]:
         devices = [row["device_id"] for row in rows]
         logger.info("Found %d device(s) for platform %s", len(devices), platform)
         return devices
+
+
+def find_device_ids(db_path: Path, platform: Optional[int] = None) -> list[DeviceId]:
+    """
+    Return the devices of one platform, or every iOS/iPadOS device if none is given.
+
+    Some macOS versions record iOS/iPadOS peers as platform 1 rather than 2, so
+    both are probed and the first occurrence of each device is kept.
+    """
+    if platform is not None:
+        return get_device_ids(db_path, platform=platform)
+    return list(
+        dict.fromkeys(
+            device_id
+            for candidate in MOBILE_PLATFORMS
+            for device_id in get_device_ids(db_path, platform=candidate)
+        )
+    )
 
 
 def iter_device_files(device_id: DeviceId) -> Iterator[Path]:
@@ -1495,14 +1516,18 @@ def global_opts(
 
 @app.command("devices")
 def cmd_devices(
-    platform: int = typer.Option(2, "--platform", help="DevicePeer platform (2=iOS)"),
+    platform: Optional[int] = typer.Option(
+        None,
+        "--platform",
+        help="DevicePeer platform; omit = iOS/iPadOS devices (2 and 1)",
+    ),
     paths: bool = typer.Option(False, "--paths", help="Include stream-dir paths"),
 ) -> None:
     """List available DevicePeer identifiers (optionally with stream-dir paths)."""
     print_json(
         data=[
             {"device_id": d, **({"path": str(STREAMS_DIR / d)} if paths else {})}
-            for d in get_device_ids(SYNC_DB_PATH, platform=platform)
+            for d in find_device_ids(SYNC_DB_PATH, platform)
         ]
     )
 
@@ -1623,7 +1648,11 @@ def cmd_events_preview(
         "-d",
         help="Specific device identifier(s); omit = all devices.",
     ),
-    platform: int = typer.Option(2, "--platform", help="DevicePeer platform (2=iOS)"),
+    platform: Optional[int] = typer.Option(
+        None,
+        "--platform",
+        help="DevicePeer platform; omit = iOS/iPadOS devices (2 and 1)",
+    ),
     limit: int = typer.Option(5, "--limit", "-n", help="Files per device (0 = all)"),
     since: Optional[str] = typer.Option(
         None,
@@ -1647,7 +1676,7 @@ def cmd_events_preview(
 
     chosen = [
         d
-        for d in get_device_ids(SYNC_DB_PATH, platform=platform)
+        for d in find_device_ids(SYNC_DB_PATH, platform)
         if selected_set is None or d in selected_set
     ]
 
@@ -1693,7 +1722,11 @@ def cmd_events_import(
         "-d",
         help="Specific device identifier(s); omit = all devices.",
     ),
-    platform: int = typer.Option(2, "--platform", help="DevicePeer platform (2=iOS)"),
+    platform: Optional[int] = typer.Option(
+        None,
+        "--platform",
+        help="DevicePeer platform; omit = iOS/iPadOS devices (2 and 1)",
+    ),
     limit: int = typer.Option(5, "--limit", "-n", help="Files per device (0 = all)"),
     since: Optional[str] = typer.Option(
         None,
@@ -1747,7 +1780,7 @@ def cmd_events_import(
 
     chosen = [
         d
-        for d in get_device_ids(SYNC_DB_PATH, platform=platform)
+        for d in find_device_ids(SYNC_DB_PATH, platform)
         if selected_set is None or d in selected_set
     ]
 
@@ -1903,14 +1936,7 @@ def cmd_watch(
             "aw-watcher-screentime", testing=effective_testing, port=effective_port
         )
 
-    # Some macOS versions record iOS/iPadOS peers as platform 1 rather than 2,
-    # so probe both and keep the first occurrence of each device.
-    all_ids = list(
-        dict.fromkeys(
-            get_device_ids(SYNC_DB_PATH, platform=2)
-            + get_device_ids(SYNC_DB_PATH, platform=1)
-        )
-    )
+    all_ids = find_device_ids(SYNC_DB_PATH)
     ids = list(
         all_ids if selected_set is None else (d for d in all_ids if d in selected_set)
     )

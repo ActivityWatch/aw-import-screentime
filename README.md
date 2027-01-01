@@ -182,7 +182,7 @@ aw-import-screentime watch --device ABCDEF0123456789
 The `events` group provides read-only previews and ActivityWatch imports that share a common set of filters:
 
 - `--device / -d` limits processing to specific device identifiers.
-- `--platform` selects the DevicePeer platform (`2` = iOS).
+- `--platform` limits processing to one DevicePeer platform (default: iPhones and iPads, which macOS records as `2` or `1`).
 - `--limit / -n` controls how many files per device are scanned (`0` = all).
 - `--since` clips stitched intervals to recent activity.
 - `--storefront` supplies App Store locales for title enrichment (defaults to `["us"]`).
@@ -233,7 +233,7 @@ List DevicePeer identifiers discovered in `sync.db`.
 aw-import-screentime devices --paths | jq .
 ```
 
-- `--platform` lets you query a different Apple platform (default `2`, which is iOS).
+- `--platform` lets you query one Apple platform (default: iPhones and iPads, which macOS records as `2` or `1`).
 - `--paths` includes the resolved stream directory for each device.
 
 ## Testing with ActivityWatch port 5666
