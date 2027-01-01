@@ -27,6 +27,7 @@ from typing import (
 )
 
 import ccl_segb
+from ccl_segb.ccl_segb_common import EntryState
 import dateparser
 import requests
 import typer
@@ -941,8 +942,8 @@ def read_new_events_for_device(
             file_events = [
                 ev
                 for ev in iter_app_in_focus_events(fp)
-                if getattr(ev, "cf_absolute_time", None) is not None
-                and ev.cf_absolute_time > state.last_cf
+                # A record without a timestamp reads as 0.0 (proto3 default).
+                if ev.cf_absolute_time > max(state.last_cf, 0.0)
             ]
         except Exception as e:
             if fp == newest:
@@ -1070,6 +1071,8 @@ def ensure_buckets_blocking(
 def iter_app_in_focus_events(file_path: Path) -> Iterator[AppInFocusEventT]:
     """Yield parsed AppInFocusEvent protobufs from a SEGB file."""
     for record in ccl_segb.read_segb_file(str(file_path)):
+        if record.state == EntryState.Deleted:
+            continue
         data = getattr(record, "data", b"")
         if not data:
             continue
@@ -1262,7 +1265,8 @@ def stitch_intervals_with_state(
         if not bundle:
             continue
         cf_absolute_time = getattr(ev, "cf_absolute_time", None)
-        if cf_absolute_time is None:
+        # proto3 reads a missing timestamp as 0.0, which would mean 2001-01-01.
+        if cf_absolute_time is None or cf_absolute_time <= 0:
             continue
         ts = datetime.fromtimestamp(cf_absolute_time + APPLE_EPOCH_OFFSET, tz=tzinfo)
         in_foreground = bool(getattr(ev, "in_foreground", False))
@@ -1365,16 +1369,44 @@ def build_stitched_events_for_files(
     tzinfo: dt_tzinfo,
     since: Optional[datetime],
     storefronts: Storefronts,
+    unreadable: Optional[list[Path]] = None,
 ) -> Events:
-    """Decode → stitch → clip (optional) → enrich; return list of Events."""
-    raw_iter = (ev for fp in files for ev in iter_app_in_focus_events(fp))
-    stitched_iter = stitch_intervals(raw_iter, tzinfo=tzinfo)
+    """Decode → sort → stitch → clip (optional) → enrich; return list of Events.
+
+    With `unreadable`, files that cannot be read are added to it and skipped;
+    without it, the first one raises.
+    """
+    # A skipped file leaves a gap. Stitch each side on its own, or the app in
+    # front before the gap would seem to have stayed there until after it.
+    runs: list[list[AppInFocusEventT]] = [[]]
+    for fp in files:
+        try:
+            runs[-1].extend(list(iter_app_in_focus_events(fp)))
+        except Exception as e:
+            if unreadable is None:
+                raise
+            logger.warning("skipping unreadable file %s: %s", fp, e)
+            unreadable.append(fp)
+            runs.append([])
+
+    events: Events = []
+    for run in runs:
+        # Files come in mtime order, which Biome or a restore can change.
+        run.sort(key=lambda ev: ev.cf_absolute_time)
+        events.extend(stitch_intervals(run, tzinfo=tzinfo))
+    events.sort(key=lambda ev: ev.timestamp)
     if since:
-        stitched_iter = clip_events_since(stitched_iter, since)
-    events = list(stitched_iter)
+        events = list(clip_events_since(events, since))
     if events:
         enrich_events_with_titles(events, storefronts=storefronts)
     return events
+
+
+def exit_if_nothing_readable(summaries: Sequence[dict[str, Any]]) -> None:
+    """Exit with 1 if there were files but not one of them could be read."""
+    scanned = sum(s["files_scanned"] for s in summaries)
+    if scanned and scanned == sum(s["files_unreadable"] for s in summaries):
+        raise typer.Exit(1)
 
 
 # --------------------------------------------------------------------------------------
@@ -1619,13 +1651,19 @@ def cmd_events_preview(
     results = []
     for dev in chosen:
         files = tail_device_files(dev, limit=limit)
+        unreadable: list[Path] = []
         events = build_stitched_events_for_files(
-            files, tzinfo=tzinfo, since=since_dt, storefronts=storefronts
+            files,
+            tzinfo=tzinfo,
+            since=since_dt,
+            storefronts=storefronts,
+            unreadable=unreadable,
         )
         results.append(
             {
                 "device_id": dev,
                 "files_scanned": len(files),
+                "files_unreadable": len(unreadable),
                 "events": [
                     {
                         "timestamp": ev.timestamp.isoformat(),
@@ -1640,6 +1678,7 @@ def cmd_events_preview(
         )
 
     print_json(data=results)
+    exit_if_nothing_readable(results)
 
 
 @events_app.command("import")
@@ -1712,8 +1751,13 @@ def cmd_events_import(
     summaries = []
     for dev in chosen:
         files = tail_device_files(dev, limit=limit)
+        unreadable: list[Path] = []
         events = build_stitched_events_for_files(
-            files, tzinfo=tzinfo, since=since_dt, storefronts=storefronts
+            files,
+            tzinfo=tzinfo,
+            since=since_dt,
+            storefronts=storefronts,
+            unreadable=unreadable,
         )
         emitted = ensure_and_emit(sink, dev, events)
         if emitted:
@@ -1726,6 +1770,7 @@ def cmd_events_import(
             {
                 "device_id": dev,
                 "files_scanned": len(files),
+                "files_unreadable": len(unreadable),
                 "events_emitted": emitted,
                 "first_timestamp": first_ts.isoformat() if first_ts else None,
                 "last_timestamp": last_ts.isoformat() if last_ts else None,
@@ -1733,6 +1778,7 @@ def cmd_events_import(
         )
 
     print_json(data=summaries)
+    exit_if_nothing_readable(summaries)
 
 
 @app.command("file")
