@@ -27,6 +27,7 @@ from typing import (
 )
 
 import ccl_segb
+from ccl_segb.ccl_segb_common import EntryState
 import dateparser
 import requests
 import typer
@@ -161,6 +162,9 @@ def init_logging(level: str) -> None:
 # Biome base paths
 # --------------------------------------------------------------------------------------
 APPLE_EPOCH_OFFSET = 978307200  # CFAbsoluteTime offset to Unix epoch (s)
+# DevicePeer platform codes used for iPhones and iPads, in order of preference.
+MOBILE_PLATFORMS = (2, 1)
+
 # Upper bound for a single stitched foreground interval. When a device stops
 # syncing while an app is frontmost, the closing event only arrives once syncing
 # resumes, so the interval would otherwise span the entire gap.
@@ -703,6 +707,24 @@ def get_device_ids(db_path: Path, platform: int = 2) -> list[DeviceId]:
         return devices
 
 
+def find_device_ids(db_path: Path, platform: Optional[int] = None) -> list[DeviceId]:
+    """
+    Return the devices of one platform, or every iOS/iPadOS device if none is given.
+
+    Some macOS versions record iOS/iPadOS peers as platform 1 rather than 2, so
+    both are probed and the first occurrence of each device is kept.
+    """
+    if platform is not None:
+        return get_device_ids(db_path, platform=platform)
+    return list(
+        dict.fromkeys(
+            device_id
+            for candidate in MOBILE_PLATFORMS
+            for device_id in get_device_ids(db_path, platform=candidate)
+        )
+    )
+
+
 def iter_device_files(device_id: DeviceId) -> Iterator[Path]:
     """
     Yield regular files in the device stream directory, oldest→newest by mtime.
@@ -941,8 +963,8 @@ def read_new_events_for_device(
             file_events = [
                 ev
                 for ev in iter_app_in_focus_events(fp)
-                if getattr(ev, "cf_absolute_time", None) is not None
-                and ev.cf_absolute_time > state.last_cf
+                # A record without a timestamp reads as 0.0 (proto3 default).
+                if ev.cf_absolute_time > max(state.last_cf, 0.0)
             ]
         except Exception as e:
             if fp == newest:
@@ -1070,6 +1092,8 @@ def ensure_buckets_blocking(
 def iter_app_in_focus_events(file_path: Path) -> Iterator[AppInFocusEventT]:
     """Yield parsed AppInFocusEvent protobufs from a SEGB file."""
     for record in ccl_segb.read_segb_file(str(file_path)):
+        if record.state == EntryState.Deleted:
+            continue
         data = getattr(record, "data", b"")
         if not data:
             continue
@@ -1262,7 +1286,8 @@ def stitch_intervals_with_state(
         if not bundle:
             continue
         cf_absolute_time = getattr(ev, "cf_absolute_time", None)
-        if cf_absolute_time is None:
+        # proto3 reads a missing timestamp as 0.0, which would mean 2001-01-01.
+        if cf_absolute_time is None or cf_absolute_time <= 0:
             continue
         ts = datetime.fromtimestamp(cf_absolute_time + APPLE_EPOCH_OFFSET, tz=tzinfo)
         in_foreground = bool(getattr(ev, "in_foreground", False))
@@ -1365,16 +1390,47 @@ def build_stitched_events_for_files(
     tzinfo: dt_tzinfo,
     since: Optional[datetime],
     storefronts: Storefronts,
+    unreadable: Optional[list[Path]] = None,
 ) -> Events:
-    """Decode → stitch → clip (optional) → enrich; return list of Events."""
-    raw_iter = (ev for fp in files for ev in iter_app_in_focus_events(fp))
-    stitched_iter = stitch_intervals(raw_iter, tzinfo=tzinfo)
+    """Decode → sort → stitch → clip (optional) → enrich; return list of Events.
+
+    With `unreadable`, files that cannot be read are added to it and skipped;
+    without it, the first one raises.
+    """
+    runs: list[list[AppInFocusEventT]] = []
+    skipped = False
+    for fp in files:
+        try:
+            runs.append(list(iter_app_in_focus_events(fp)))
+        except Exception as e:
+            if unreadable is None:
+                raise
+            logger.warning("skipping unreadable file %s: %s", fp, e)
+            unreadable.append(fp)
+            skipped = True
+    if not skipped:
+        runs = [[ev for run in runs for ev in run]]
+    # else: nothing says which period a skipped file covers. Stitch each file on its
+    # own, or the app in front before the gap would seem to stay there until after it.
+
+    events: Events = []
+    for run in runs:
+        # Files come in mtime order, which Biome or a restore can change.
+        run.sort(key=lambda ev: ev.cf_absolute_time)
+        events.extend(stitch_intervals(run, tzinfo=tzinfo))
+    events.sort(key=lambda ev: ev.timestamp)
     if since:
-        stitched_iter = clip_events_since(stitched_iter, since)
-    events = list(stitched_iter)
+        events = list(clip_events_since(events, since))
     if events:
         enrich_events_with_titles(events, storefronts=storefronts)
     return events
+
+
+def exit_if_nothing_readable(summaries: Sequence[dict[str, Any]]) -> None:
+    """Exit with 1 if there were files but not one of them could be read."""
+    scanned = sum(s["files_scanned"] for s in summaries)
+    if scanned and scanned == sum(s["files_unreadable"] for s in summaries):
+        raise typer.Exit(1)
 
 
 # --------------------------------------------------------------------------------------
@@ -1460,14 +1516,18 @@ def global_opts(
 
 @app.command("devices")
 def cmd_devices(
-    platform: int = typer.Option(2, "--platform", help="DevicePeer platform (2=iOS)"),
+    platform: Optional[int] = typer.Option(
+        None,
+        "--platform",
+        help="DevicePeer platform; omit = iOS/iPadOS devices (2 and 1)",
+    ),
     paths: bool = typer.Option(False, "--paths", help="Include stream-dir paths"),
 ) -> None:
     """List available DevicePeer identifiers (optionally with stream-dir paths)."""
     print_json(
         data=[
             {"device_id": d, **({"path": str(STREAMS_DIR / d)} if paths else {})}
-            for d in get_device_ids(SYNC_DB_PATH, platform=platform)
+            for d in find_device_ids(SYNC_DB_PATH, platform)
         ]
     )
 
@@ -1588,7 +1648,11 @@ def cmd_events_preview(
         "-d",
         help="Specific device identifier(s); omit = all devices.",
     ),
-    platform: int = typer.Option(2, "--platform", help="DevicePeer platform (2=iOS)"),
+    platform: Optional[int] = typer.Option(
+        None,
+        "--platform",
+        help="DevicePeer platform; omit = iOS/iPadOS devices (2 and 1)",
+    ),
     limit: int = typer.Option(5, "--limit", "-n", help="Files per device (0 = all)"),
     since: Optional[str] = typer.Option(
         None,
@@ -1612,20 +1676,26 @@ def cmd_events_preview(
 
     chosen = [
         d
-        for d in get_device_ids(SYNC_DB_PATH, platform=platform)
+        for d in find_device_ids(SYNC_DB_PATH, platform)
         if selected_set is None or d in selected_set
     ]
 
     results = []
     for dev in chosen:
         files = tail_device_files(dev, limit=limit)
+        unreadable: list[Path] = []
         events = build_stitched_events_for_files(
-            files, tzinfo=tzinfo, since=since_dt, storefronts=storefronts
+            files,
+            tzinfo=tzinfo,
+            since=since_dt,
+            storefronts=storefronts,
+            unreadable=unreadable,
         )
         results.append(
             {
                 "device_id": dev,
                 "files_scanned": len(files),
+                "files_unreadable": len(unreadable),
                 "events": [
                     {
                         "timestamp": ev.timestamp.isoformat(),
@@ -1640,6 +1710,7 @@ def cmd_events_preview(
         )
 
     print_json(data=results)
+    exit_if_nothing_readable(results)
 
 
 @events_app.command("import")
@@ -1651,7 +1722,11 @@ def cmd_events_import(
         "-d",
         help="Specific device identifier(s); omit = all devices.",
     ),
-    platform: int = typer.Option(2, "--platform", help="DevicePeer platform (2=iOS)"),
+    platform: Optional[int] = typer.Option(
+        None,
+        "--platform",
+        help="DevicePeer platform; omit = iOS/iPadOS devices (2 and 1)",
+    ),
     limit: int = typer.Option(5, "--limit", "-n", help="Files per device (0 = all)"),
     since: Optional[str] = typer.Option(
         None,
@@ -1705,15 +1780,20 @@ def cmd_events_import(
 
     chosen = [
         d
-        for d in get_device_ids(SYNC_DB_PATH, platform=platform)
+        for d in find_device_ids(SYNC_DB_PATH, platform)
         if selected_set is None or d in selected_set
     ]
 
     summaries = []
     for dev in chosen:
         files = tail_device_files(dev, limit=limit)
+        unreadable: list[Path] = []
         events = build_stitched_events_for_files(
-            files, tzinfo=tzinfo, since=since_dt, storefronts=storefronts
+            files,
+            tzinfo=tzinfo,
+            since=since_dt,
+            storefronts=storefronts,
+            unreadable=unreadable,
         )
         emitted = ensure_and_emit(sink, dev, events)
         if emitted:
@@ -1726,6 +1806,7 @@ def cmd_events_import(
             {
                 "device_id": dev,
                 "files_scanned": len(files),
+                "files_unreadable": len(unreadable),
                 "events_emitted": emitted,
                 "first_timestamp": first_ts.isoformat() if first_ts else None,
                 "last_timestamp": last_ts.isoformat() if last_ts else None,
@@ -1733,6 +1814,7 @@ def cmd_events_import(
         )
 
     print_json(data=summaries)
+    exit_if_nothing_readable(summaries)
 
 
 @app.command("file")
@@ -1854,14 +1936,7 @@ def cmd_watch(
             "aw-watcher-screentime", testing=effective_testing, port=effective_port
         )
 
-    # Some macOS versions record iOS/iPadOS peers as platform 1 rather than 2,
-    # so probe both and keep the first occurrence of each device.
-    all_ids = list(
-        dict.fromkeys(
-            get_device_ids(SYNC_DB_PATH, platform=2)
-            + get_device_ids(SYNC_DB_PATH, platform=1)
-        )
-    )
+    all_ids = find_device_ids(SYNC_DB_PATH)
     ids = list(
         all_ids if selected_set is None else (d for d in all_ids if d in selected_set)
     )
