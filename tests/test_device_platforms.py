@@ -26,8 +26,13 @@ def add_devices(path: Path, *rows: tuple[str, int]) -> None:
         conn.executemany("INSERT INTO DevicePeer VALUES (?, ?)", rows)
 
 
+# A path that never exists, so the CLI falls back to built-in defaults instead
+# of reading the developer's saved configuration.
+ISOLATED_CONFIG_PATH = Path("/nonexistent/aw-import-screentime-test-config.toml")
+
+
 def run_json(*args: str) -> list[dict]:
-    result = CliRunner().invoke(mod.app, list(args))
+    result = CliRunner().invoke(mod.app, ["--config", str(ISOLATED_CONFIG_PATH), *args])
     assert result.exit_code == 0, result.output
     # Log lines can precede the JSON, depending on the click version.
     start = re.search(r"^\[", result.stdout, re.MULTILINE)
@@ -77,3 +82,15 @@ def test_sync_gap_is_clamped_and_normal_intervals_are_kept() -> None:
     assert stitched[0].duration.total_seconds() == mod.MAX_INTERVAL_SECONDS
     assert stitched[1].duration.total_seconds() == pytest.approx(2.73 * hour)
     assert stitched[0].timestamp == datetime(2001, 1, 1, 1, tzinfo=timezone.utc)
+
+
+def test_commands_ignore_a_saved_watch_device_filter(
+    sync_db, tmp_path: Path, monkeypatch
+) -> None:
+    """A developer's saved watch.device filter must not leak into these tests."""
+    saved_config = tmp_path / "saved.toml"
+    saved_config.write_text('[watch]\ndevice = ["not-the-fixture-device"]\n')
+    monkeypatch.setattr(mod, "DEFAULT_CONFIG_PATH", saved_config)
+    add_devices(sync_db, ("mac", 4), ("ipad", 1))
+
+    assert [d["device_id"] for d in run_json("events", "preview")] == ["ipad"]
